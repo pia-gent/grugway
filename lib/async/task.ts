@@ -1,24 +1,19 @@
 import { asInfallible, Err, Ok, type Result } from "../core/result.ts";
-import type { ExecutorFn } from "./_internal.ts";
-import {
-  andEnsureTask,
-  chainTaskFailure,
-  chainTaskSuccess,
-  cloneTask,
-  inspectTaskFailure,
-  inspectTaskSuccess,
-  iterTask,
-  mapTaskFailure,
-  mapTaskSuccess,
-  mapTaskSuccessOr,
-  mapTaskSuccessOrElse,
-  orEnsureTask,
-  tapTask,
-  unwrapTask,
-  unwrapTaskOr,
-  unwrapTaskOrElse,
-  zipTask,
-} from "./_internal.ts";
+
+/**
+ * @internal
+ */
+type ExecutorFn<T, E> = ConstructorParameters<
+  typeof Promise<Result<T, E>>
+>[0];
+
+/**
+ * @internal
+ * Type guard for PromiseLike values
+ */
+function _isThenable<T>(v: T | PromiseLike<T>): v is PromiseLike<T> {
+  return v != null && typeof (v as PromiseLike<T>).then === "function";
+}
 
 /**
  * This is the interface of the return value of {@linkcode Task.deferred}
@@ -51,6 +46,17 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   }
 
   /**
+   * Prevents `.then()`, `.catch()`, `.finally()` from constructing Task
+   * instances internally. This avoids unnecessary Task allocations when
+   * chaining off `this` in instance methods.
+   *
+   * @internal
+   */
+  static override get [Symbol.species](): PromiseConstructor {
+    return Promise;
+  }
+
+  /**
    * =======================
    *    TASK CONSTRUCTORS
    * =======================
@@ -75,6 +81,11 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   static of<T, E>(
     value: Result<T, E> | PromiseLike<Result<T, E>>,
   ): Task<T, E> {
+    if (_isThenable(value)) {
+      return new Task<T, E>((resolve, reject) =>
+        value.then(resolve, reject)
+      );
+    }
     return new Task<T, E>((resolve) => resolve(value));
   }
 
@@ -178,7 +189,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
     const p = new Promise<Result<T, E>>((resolve) => resolve(fn()))
       .catch(asInfallible);
 
-    return new Task<T, E>((resolve) => resolve(p));
+    return new Task<T, E>((resolve, reject) => p.then(resolve, reject));
   }
 
   /**
@@ -245,7 +256,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
     const p = new Promise<T>((resolve) => resolve(fn()))
       .then((v) => Ok(v), (e) => Err(errorMapFn(e)));
 
-    return new Task<T, E>((resolve) => resolve(p));
+    return new Task<T, E>((resolve, reject) => p.then(resolve, reject));
   }
 
   /**
@@ -289,7 +300,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
       const p = new Promise<R>((resolve) => resolve(fn(...args)))
         .then((v) => ctor(v), (e) => Err(errorMapFn(e)));
 
-      return new Task<T, E>((resolve) => resolve(p));
+      return new Task<T, E>((resolve, reject) => p.then(resolve, reject));
     };
   }
 
@@ -313,41 +324,139 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   }
 
   clone(): Task<T, E> {
-    return Task.of(cloneTask(this));
+    return new Task<T, E>((resolve, reject) => {
+      this.then((res) => resolve(res.clone()), reject);
+    });
   }
 
   map<T2>(mapFn: (v: T) => T2 | PromiseLike<T2>): Task<T2, E> {
-    return Task.of(mapTaskSuccess(this, mapFn));
+    return new Task<T2, E>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isErr()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const mapped = mapFn(res.unwrap());
+          if (_isThenable(mapped)) {
+            mapped.then((v) => resolve(Ok(v)), reject);
+          } else {
+            resolve(Ok(mapped));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   mapOr<T2>(
     mapFn: (v: T) => T2 | PromiseLike<T2>,
     orValue: T2 | PromiseLike<T2>,
   ): Task<T2, never> {
-    return Task.of(mapTaskSuccessOr(this, mapFn, orValue));
+    return new Task<T2, never>((resolve, reject) => {
+      this.then((res) => {
+        try {
+          const source = res.isErr() ? orValue : mapFn(res.unwrap());
+          if (_isThenable(source)) {
+            source.then((v) => resolve(Ok(v)), reject);
+          } else {
+            resolve(Ok(source));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   mapOrElse<T2>(
     mapFn: (v: T) => T2 | PromiseLike<T2>,
     orFn: (e: E) => T2 | PromiseLike<T2>,
   ): Task<T2, never> {
-    return Task.of(mapTaskSuccessOrElse(this, mapFn, orFn));
+    return new Task<T2, never>((resolve, reject) => {
+      this.then((res) => {
+        try {
+          const source = res.isErr()
+            ? orFn(res.unwrap())
+            : mapFn(res.unwrap());
+          if (_isThenable(source)) {
+            source.then((v) => resolve(Ok(v)), reject);
+          } else {
+            resolve(Ok(source));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   mapErr<E2>(mapFn: (v: E) => E2 | PromiseLike<E2>): Task<T, E2> {
-    return Task.of(mapTaskFailure(this, mapFn));
+    return new Task<T, E2>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isOk()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const mapped = mapFn(res.unwrap());
+          if (_isThenable(mapped)) {
+            mapped.then((e) => resolve(Err(e)), reject);
+          } else {
+            resolve(Err(mapped));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   andThen<T2, E2>(
     thenFn: (v: T) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T2, E | E2> {
-    return Task.of(chainTaskSuccess(this, thenFn));
+    return new Task<T2, E | E2>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isErr()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const next = thenFn(res.unwrap());
+          if (_isThenable(next)) {
+            next.then(resolve, reject);
+          } else {
+            resolve(next);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   orElse<T2, E2>(
     elseFn: (v: E) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T | T2, E2> {
-    return Task.of(chainTaskFailure(this, elseFn));
+    return new Task<T | T2, E2>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isOk()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const next = elseFn(res.unwrap());
+          if (_isThenable(next)) {
+            next.then(resolve, reject);
+          } else {
+            resolve(next);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   /**
@@ -391,7 +500,24 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   andEnsure<T2, E2>(
     ensureFn: (v: T) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T, E | E2> {
-    return Task.of(andEnsureTask(this, ensureFn));
+    return new Task<T, E | E2>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isErr()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const check = ensureFn(res.unwrap());
+          if (_isThenable(check)) {
+            check.then((checkRes) => resolve(checkRes.and(res)), reject);
+          } else {
+            resolve(check.and(res));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   /**
@@ -435,25 +561,102 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   orEnsure<T2, E2>(
     ensureFn: (v: E) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T | T2, E> {
-    return Task.of(orEnsureTask(this, ensureFn));
+    return new Task<T | T2, E>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isOk()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const check = ensureFn(res.unwrap());
+          if (_isThenable(check)) {
+            check.then((checkRes) => resolve(checkRes.or(res)), reject);
+          } else {
+            resolve(check.or(res));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   zip<T2, E2>(
     rhs: Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<[T, T2], E | E2> {
-    return Task.of(zipTask(this, rhs));
+    return new Task<[T, T2], E | E2>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isErr()) {
+          resolve(res);
+          return;
+        }
+        if (_isThenable(rhs)) {
+          rhs.then((rhsRes) => resolve(res.zip(rhsRes)), reject);
+        } else {
+          resolve(res.zip(rhs));
+        }
+      }, reject);
+    });
   }
 
   tap(tapFn: (v: Result<T, E>) => void | PromiseLike<void>): Task<T, E> {
-    return Task.of(tapTask(this, tapFn));
+    return new Task<T, E>((resolve, reject) => {
+      this.then((res) => {
+        try {
+          const cloned = res.clone();
+          const voidResult = tapFn(cloned);
+          if (_isThenable(voidResult)) {
+            voidResult.then(() => resolve(res), reject);
+          } else {
+            resolve(res);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   inspect(inspectFn: (v: T) => void | PromiseLike<void>): Task<T, E> {
-    return Task.of(inspectTaskSuccess(this, inspectFn));
+    return new Task<T, E>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isErr()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const voidResult = inspectFn(res.unwrap());
+          if (_isThenable(voidResult)) {
+            voidResult.then(() => resolve(res), reject);
+          } else {
+            resolve(res);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   inspectErr(inspectFn: (v: E) => void | PromiseLike<void>): Task<T, E> {
-    return Task.of(inspectTaskFailure(this, inspectFn));
+    return new Task<T, E>((resolve, reject) => {
+      this.then((res) => {
+        if (res.isOk()) {
+          resolve(res);
+          return;
+        }
+        try {
+          const voidResult = inspectFn(res.unwrap());
+          if (_isThenable(voidResult)) {
+            voidResult.then(() => resolve(res), reject);
+          } else {
+            resolve(res);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }, reject);
+    });
   }
 
   /**
@@ -462,7 +665,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   trip<T2, E2>(
     tripFn: (v: T) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T, E | E2> {
-    return Task.of(andEnsureTask(this, tripFn));
+    return this.andEnsure(tripFn);
   }
 
   /**
@@ -471,7 +674,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
   rise<T2, E2>(
     riseFn: (v: E) => Result<T2, E2> | PromiseLike<Result<T2, E2>>,
   ): Task<T | T2, E> {
-    return Task.of(orEnsureTask(this, riseFn));
+    return this.orEnsure(riseFn);
   }
 
   /**
@@ -500,7 +703,7 @@ export class Task<T, E> extends Promise<Result<T, E>> {
    * ```
    */
   unwrap(): Promise<T | E> {
-    return unwrapTask(this);
+    return this.then((res) => res.unwrap());
   }
 
   /**
@@ -524,7 +727,10 @@ export class Task<T, E> extends Promise<Result<T, E>> {
    * ```
    */
   unwrapOr<T2>(orValue: T2 | PromiseLike<T2>): Promise<T | T2> {
-    return unwrapTaskOr(this, orValue);
+    return this.then((res) => {
+      if (res.isOk()) return res.unwrap();
+      return orValue;
+    });
   }
 
   /**
@@ -550,7 +756,10 @@ export class Task<T, E> extends Promise<Result<T, E>> {
    * ```
    */
   unwrapOrElse<T2>(orFn: (e: E) => T2 | PromiseLike<T2>): Promise<T | T2> {
-    return unwrapTaskOrElse(this, orFn);
+    return this.then((res) => {
+      if (res.isOk()) return res.unwrap();
+      return orFn(res.unwrap());
+    });
   }
 
   /**
@@ -597,8 +806,12 @@ export class Task<T, E> extends Promise<Result<T, E>> {
    * main().then(() => console.log("Done"));
    * ```
    */
-  iter(): AsyncIterableIterator<T> {
-    return iterTask(this);
+  async *iter(): AsyncIterableIterator<T> {
+    const res = await this;
+
+    if (res.isErr()) return;
+
+    yield res.unwrap();
   }
 
   /**
